@@ -1,3 +1,5 @@
+mod tui;
+
 use std::{
     collections::HashMap,
     env, fs,
@@ -10,6 +12,8 @@ use std::{
 const HELP: &str = "res-monitor — see which apps use RAM on Linux
 
 Usage: res-monitor [--tmux] [--watch] [--top N] [--config FILE]
+
+Run without flags in a terminal to open the live dashboard.
 
   --watch        Refresh every two seconds (Ctrl-C to quit)
   --tmux         Group pane processes and their descendants by tmux session
@@ -243,6 +247,9 @@ fn app_groups(labels: &HashMap<String, String>) -> io::Result<HashMap<String, Gr
 }
 
 fn run() -> Result<(), String> {
+    if env::args_os().len() == 1 && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        return tui::run().map_err(|e| e.to_string());
+    }
     let mut top = None;
     let mut watch = false;
     let mut tmux = false;
