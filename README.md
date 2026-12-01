@@ -3,6 +3,8 @@
 A little TUI that shows which processes/tmux sessions are using your precious
 RAM.
 
+![RAM Altman ranking six tmux sessions by memory usage, with a combined total of 2.4 GiB](screenshot.png)
+
 > "[...] it's quite terrible to have everybody have a bunch of the world's
 > limited supply of DRAM sitting in their own computer." -
 > [Sam Altman](https://cheekypint.transistor.fm/39/transcript#:~:text=But%20from%20a%20global%20allocation%20perspective)
