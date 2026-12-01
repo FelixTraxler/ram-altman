@@ -9,10 +9,11 @@ use std::{
 
 const HELP: &str = "res-monitor — see which apps use RAM on Linux
 
-Usage: res-monitor [--watch] [--top N] [--config FILE]
+Usage: res-monitor [--tmux] [--watch] [--top N] [--config FILE]
 
   --watch        Refresh every two seconds (Ctrl-C to quit)
-  --top N        Show the N largest app groups and their combined RAM (default view: 8 groups)
+  --tmux         Group pane processes and their descendants by tmux session
+  --top N        Show the N largest groups and their combined RAM (default view: 8 groups)
   --config FILE  Read personal labels, one executable=Display Name per line
   -h, --help     Show this help";
 
@@ -77,7 +78,83 @@ fn read_labels(path: PathBuf) -> Result<HashMap<String, String>, String> {
     Ok(labels)
 }
 
-fn snapshot(top: Option<usize>, labels: &HashMap<String, String>) -> io::Result<String> {
+fn tmux_groups() -> io::Result<HashMap<String, Group>> {
+    let output = std::process::Command::new("tmux")
+        .args([
+            "list-panes",
+            "-a",
+            "-F",
+            "#{pane_dead}\t#{pane_pid}\t#{session_name}",
+        ])
+        .output()
+        .map_err(|e| io::Error::other(format!("could not run tmux: {e}")))?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "tmux: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let mut panes = HashMap::<u32, Vec<String>>::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((pid, session)) = line.strip_prefix("0\t").and_then(|s| s.split_once('\t')) else {
+            continue;
+        };
+        if let Ok(pid) = pid.parse() {
+            panes.entry(pid).or_default().push(session.into());
+        }
+    }
+    // Linked windows expose the same pane in multiple sessions. Count its tree once.
+    let owners: HashMap<_, _> = panes
+        .into_iter()
+        .map(|(pid, mut names)| {
+            names.sort();
+            names.dedup();
+            (pid, names.join(" + "))
+        })
+        .collect();
+    let mut processes = HashMap::new();
+    for entry in fs::read_dir("/proc")?.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(status) = fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        let parent = status
+            .lines()
+            .find_map(|s| s.strip_prefix("PPid:")?.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        processes.insert(pid, (parent, kib_field(&status, "VmRSS:").unwrap_or(0)));
+    }
+    let mut groups = HashMap::<String, Group>::new();
+    for (&pid, &(_, rss)) in &processes {
+        if rss == 0 {
+            continue;
+        }
+        let mut ancestor = pid;
+        // Bound the walk in case processes exit and PIDs are reused during sampling.
+        for _ in 0..=processes.len() {
+            if let Some(session) = owners.get(&ancestor) {
+                let group = groups.entry(session.clone()).or_default();
+                group.rss += rss;
+                group.count += 1;
+                break;
+            }
+            let Some(&(parent, _)) = processes.get(&ancestor) else {
+                break;
+            };
+            ancestor = parent;
+        }
+    }
+    Ok(groups)
+}
+
+fn snapshot(
+    top: Option<usize>,
+    labels: &HashMap<String, String>,
+    tmux: bool,
+) -> io::Result<String> {
     let mem = fs::read_to_string("/proc/meminfo")?;
     let field = |key| {
         kib_field(&mem, key)
@@ -100,6 +177,40 @@ fn snapshot(top: Option<usize>, labels: &HashMap<String, String>) -> io::Result<
         size(available)
     );
 
+    let groups = if tmux {
+        tmux_groups()?
+    } else {
+        app_groups(labels)?
+    };
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_unstable_by(|(a, x), (b, y)| y.rss.cmp(&x.rss).then(a.cmp(b)));
+    let column = if tmux { "TMUX SESSION" } else { "APP" };
+    out.push_str(&format!("\n        RAM   PROCS   {column}\n"));
+    if groups.is_empty() {
+        out.push_str("No processes with readable RAM usage in this view.\n");
+    }
+    groups.truncate(top.unwrap_or(8));
+    for (name, group) in &groups {
+        let safe_name: String = name.chars().filter(|c| !c.is_control()).collect();
+        out.push_str(&format!(
+            "{:>11}   {:>5}   {safe_name}\n",
+            size(group.rss),
+            group.count
+        ));
+    }
+    if top.is_some() {
+        let subtotal = groups.iter().map(|(_, group)| group.rss).sum();
+        let kind = if tmux { "sessions" } else { "apps" };
+        out.push_str(&format!(
+            "\nTotal RAM for displayed {kind}: {}\n",
+            size(subtotal)
+        ));
+    }
+    out.push_str("\nTotals use resident memory (RSS) and can count shared pages more than once.\n");
+    Ok(out)
+}
+
+fn app_groups(labels: &HashMap<String, String>) -> io::Result<HashMap<String, Group>> {
     let mut groups = HashMap::<String, Group>::new();
     for entry in fs::read_dir("/proc")?.flatten() {
         if entry.file_name().to_string_lossy().parse::<u32>().is_err() {
@@ -128,37 +239,13 @@ fn snapshot(top: Option<usize>, labels: &HashMap<String, String>) -> io::Result<
         group.rss += rss;
         group.count += 1;
     }
-    let mut groups: Vec<_> = groups.into_iter().collect();
-    groups.sort_unstable_by(|(a, x), (b, y)| y.rss.cmp(&x.rss).then(a.cmp(b)));
-    out.push_str("\n        RAM   PROCS   APP\n");
-    if groups.is_empty() {
-        out.push_str("No processes with readable RAM usage.\n");
-    }
-    groups.truncate(top.unwrap_or(8));
-    for (name, group) in &groups {
-        let safe_name: String = name.chars().filter(|c| !c.is_control()).collect();
-        out.push_str(&format!(
-            "{:>11}   {:>5}   {safe_name}\n",
-            size(group.rss),
-            group.count
-        ));
-    }
-    if top.is_some() {
-        let subtotal = groups.iter().map(|(_, group)| group.rss).sum();
-        out.push_str(&format!(
-            "\nTotal RAM for displayed apps: {}\n",
-            size(subtotal)
-        ));
-    }
-    out.push_str(
-        "\nApp totals use resident memory (RSS) and can count shared pages more than once.\n",
-    );
-    Ok(out)
+    Ok(groups)
 }
 
 fn run() -> Result<(), String> {
     let mut top = None;
     let mut watch = false;
+    let mut tmux = false;
     let mut labels = HashMap::new();
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -168,6 +255,7 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--watch" => watch = true,
+            "--tmux" => tmux = true,
             "--top" => {
                 top = Some(
                     args.next()
@@ -184,8 +272,7 @@ fn run() -> Result<(), String> {
     }
     let terminal = io::stdout().is_terminal();
     loop {
-        let report =
-            snapshot(top, &labels).map_err(|e| format!("reading Linux memory data: {e}"))?;
+        let report = snapshot(top, &labels, tmux).map_err(|e| e.to_string())?;
         let mut stdout = io::stdout().lock();
         let prefix = if watch && terminal {
             "\x1b[H\x1b[2J"
